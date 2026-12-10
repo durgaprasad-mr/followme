@@ -14,6 +14,7 @@ import argparse
 import logging
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 from libs import db
@@ -53,7 +54,16 @@ def step(label: str) -> None:
     logger.info(f"=== {label} ===")
 
 
-def run_cycle(args: argparse.Namespace, settings: dict) -> None:
+def run_script(entrypoint: Callable[[], int], argv: list[str]) -> int:
+    previous_argv = sys.argv
+    sys.argv = argv
+    try:
+        return entrypoint()
+    finally:
+        sys.argv = previous_argv
+
+
+def run_cycle(args: argparse.Namespace, settings: dict) -> int:
     from scripts.fetch import main as fetch_main
     from scripts.evaluate import main as evaluate_main
     from scripts.subscribe import main as subscribe_main
@@ -63,35 +73,32 @@ def run_cycle(args: argparse.Namespace, settings: dict) -> None:
     subscribe_threshold = args.subscribe_threshold if args.subscribe_threshold is not None else settings["subscribe_threshold"]
     star_threshold = args.star_threshold if args.star_threshold is not None else settings["star_threshold"]
     window = args.window_hours if args.window_hours is not None else settings["window_hours"]
+    limit_args = [] if args.evaluate_limit is None else ["-l", str(args.evaluate_limit)]
+    dry_run_args = ["--dry-run"] if args.dry_run else []
+    stages = (
+        (fetch_main, ["scripts/fetch.py", "-n", str(count)]),
+        (evaluate_main, ["scripts/evaluate.py", *limit_args]),
+        (subscribe_main, ["scripts/subscribe.py", "-s", str(subscribe_threshold), "-w", str(window), *dry_run_args]),
+        (star_main, ["scripts/star.py", "-s", str(star_threshold), "-w", str(window), *dry_run_args]),
+    )
 
-    step(f"fetch -n {count}")
-    sys.argv = ["scripts/fetch.py", "-n", str(count)]
-    fetch_main()
-
-    step(f"evaluate{'' if args.evaluate_limit is None else f' -l {args.evaluate_limit}'}")
-    sys.argv = ["scripts/evaluate.py"] + (["-l", str(args.evaluate_limit)] if args.evaluate_limit is not None else [])
-    evaluate_main()
-
-    step(f"subscribe -s {subscribe_threshold} -w {window}")
-    sub_argv = ["scripts/subscribe.py", "-s", str(subscribe_threshold), "-w", str(window)]
-    if args.dry_run:
-        sub_argv.append("--dry-run")
-    sys.argv = sub_argv
-    subscribe_main()
-
-    step(f"star -s {star_threshold} -w {window}")
-    star_argv = ["scripts/star.py", "-s", str(star_threshold), "-w", str(window)]
-    if args.dry_run:
-        star_argv.append("--dry-run")
-    sys.argv = star_argv
-    star_main()
+    for entrypoint, argv in stages:
+        step(" ".join(argv))
+        status = run_script(entrypoint, argv)
+        if status:
+            logger.error(f"{argv[0]} failed with exit code {status}")
+            return status
 
     conn = db.connect(settings["db_path"])
-    s = db.stats(conn)
+    try:
+        s = db.stats(conn)
+    finally:
+        conn.close()
     logger.info(
         f"DB stats: total={s['total']} evaluated={s['evaluated']} "
         f"followed_profiles={s['followed']} starred={s['starred']} flagged={s['flagged']}"
     )
+    return 0
 
 
 def main() -> int:
@@ -99,8 +106,7 @@ def main() -> int:
     settings = load_settings(Path(__file__).resolve().parent)
 
     if not args.infinite:
-        run_cycle(args, settings)
-        return 0
+        return run_cycle(args, settings)
 
     cycle = 0
     while True:

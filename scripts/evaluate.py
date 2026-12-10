@@ -47,6 +47,7 @@ def main() -> int:
     repo_dir = Path(settings["repo_dir"])
     logger.info(f"Evaluating {len(pending)} repos with model {settings['ollama_model']}")
 
+    evaluated = 0
     for index, row in enumerate(pending, start=1):
         full_name = row["repo"]
         logger.info(f"[{index}/{len(pending)}] {full_name}")
@@ -64,6 +65,7 @@ def main() -> int:
                 conn, full_name, result["idea"], result["skill"], result["description"],
                 security_flag=result["security_flag"], security_reason=result["security_reason"],
             )
+            evaluated += 1
             if result["security_flag"]:
                 logger.warning(f"  ⚠ SECURITY FLAG {full_name}: {result['security_reason']} "
                                f"— excluded from follow/star")
@@ -76,6 +78,9 @@ def main() -> int:
         finally:
             if repo_dir.exists():
                 shutil.rmtree(repo_dir, ignore_errors=True)
+    if not evaluated:
+        logger.error("No pending repositories could be evaluated")
+        return 1
     return 0
 
 
